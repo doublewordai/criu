@@ -2266,6 +2266,10 @@ skip_ns_bouncing:
 			pr_debug("restore late stage hook for external plugin failed\n");
 	}
 
+	ret = run_plugins(RESUME_DEVICES_LATE_FLUSH);
+	if (ret < 0 && ret != -ENOTSUP)
+		pr_debug("restore late stage flush hook for external plugin failed\n");
+
 	ret = run_scripts(ACT_PRE_RESUME);
 	if (ret)
 		pr_err("Pre-resume script ret code %d\n", ret);
