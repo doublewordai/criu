@@ -59,6 +59,16 @@ struct pid_info {
  */
 static LIST_HEAD(cuda_pids);
 
+/* Used during restore to collect PIDs for parallel GPU context restore */
+struct restore_pid_info {
+	int pid;
+	int restore_tid;
+	k_rtsigset_t save_sigset;
+	struct list_head list;
+};
+static LIST_HEAD(restore_pids);
+static int restore_pid_count = 0;
+
 static void dealloc_pid_buffer(struct list_head *pid_buf)
 {
 	struct pid_info *info;
@@ -528,20 +538,271 @@ interrupt:
 	return ret != 0 ? ret : int_ret;
 }
 
+/* launch_cuda_checkpoint_async: fork cuda-checkpoint but don't wait.
+ * Returns child pid on success, -1 on error.
+ */
+static int launch_cuda_checkpoint_async(const char **args)
+{
+	int child_pid = fork();
+	if (child_pid == -1) {
+		pr_perror("Failed to fork for async cuda-checkpoint");
+		return -1;
+	}
+	if (child_pid == 0) {
+		close_fds(STDERR_FILENO + 1);
+		execvp(args[0], (char **)args);
+		_exit(EXIT_FAILURE);
+	}
+	return child_pid;
+}
+
 int cuda_plugin_resume_devices_late(int pid)
 {
+	struct restore_pid_info *rpi;
+
 	if (plugin_disabled) {
 		return -ENOTSUP;
 	}
 
-	/* RESUME_DEVICES_LATE is used during `criu restore`.
-	 * Here, we assume that users expect the target process
-	 * to be in a "running" state after restore, even if it was
-	 * in a "locked" or "checkpointed" state during `criu dump`.
-	 */
-	return resume_device(pid, 1, CUDA_TASK_RUNNING);
+	/* Just collect the PID — all work deferred to flush hook */
+	rpi = xmalloc(sizeof(*rpi));
+	if (rpi == NULL)
+		return -1;
+
+	rpi->pid = pid;
+	rpi->restore_tid = -1; /* resolved in flush */
+	list_add_tail(&rpi->list, &restore_pids);
+	restore_pid_count++;
+
+	pr_info("collected pid %d for parallel restore (%d so far)\n",
+		pid, restore_pid_count);
+
+	return 0;
 }
 CR_PLUGIN_REGISTER_HOOK(CR_PLUGIN_HOOK__RESUME_DEVICES_LATE, cuda_plugin_resume_devices_late)
+
+int cuda_plugin_resume_devices_late_flush(void)
+{
+	struct restore_pid_info *rpi;
+	int ret = 0;
+	int i;
+
+	if (plugin_disabled)
+		return -ENOTSUP;
+
+	if (restore_pid_count == 0)
+		return 0;
+
+	pr_info("parallel restore: %d candidate processes\n", restore_pid_count);
+
+	/* Phase 0: Resolve restore TIDs in parallel */
+	{
+		struct restore_pid_info *n;
+		int *tid_children;
+		int *tid_pipes; /* read ends of pipes for each child's output */
+		int count = restore_pid_count;
+
+		tid_children = xmalloc(count * sizeof(int));
+		tid_pipes = xmalloc(count * sizeof(int));
+		if (!tid_children || !tid_pipes) {
+			xfree(tid_children);
+			xfree(tid_pipes);
+			ret = -1;
+			goto cleanup;
+		}
+
+		/* Fork all get-restore-tid calls */
+		i = 0;
+		list_for_each_entry(rpi, &restore_pids, list) {
+			int pfd[2];
+			if (pipe(pfd) != 0) {
+				tid_children[i] = -1;
+				tid_pipes[i] = -1;
+				i++;
+				continue;
+			}
+			tid_children[i] = fork();
+			if (tid_children[i] == -1) {
+				close(pfd[0]);
+				close(pfd[1]);
+				tid_pipes[i] = -1;
+				i++;
+				continue;
+			}
+			if (tid_children[i] == 0) {
+				/* child: run get-restore-tid, write result to pipe */
+				close(pfd[0]);
+				dup2(pfd[1], STDOUT_FILENO);
+				dup2(pfd[1], STDERR_FILENO);
+				close(pfd[1]);
+				close_fds(STDERR_FILENO + 1);
+				char pid_buf[16];
+				snprintf(pid_buf, sizeof(pid_buf), "%d", rpi->pid);
+				const char *args[] = { CUDA_CHECKPOINT, "--get-restore-tid",
+						       "--pid", pid_buf, NULL };
+				execvp(args[0], (char **)args);
+				_exit(EXIT_FAILURE);
+			}
+			close(pfd[1]);
+			tid_pipes[i] = pfd[0];
+			i++;
+		}
+
+		/* Collect results */
+		i = 0;
+		list_for_each_entry_safe(rpi, n, &restore_pids, list) {
+			if (tid_children[i] == -1 || tid_pipes[i] == -1) {
+				/* Failed to fork — remove from list */
+				list_del(&rpi->list);
+				xfree(rpi);
+				restore_pid_count--;
+				i++;
+				continue;
+			}
+			char buf[CUDA_CKPT_BUF_SIZE];
+			int off = 0;
+			while (off < (int)sizeof(buf) - 1) {
+				int r = read(tid_pipes[i], buf + off, sizeof(buf) - 1 - off);
+				if (r <= 0) break;
+				off += r;
+			}
+			buf[off] = '\0';
+			close(tid_pipes[i]);
+
+			int wstatus;
+			waitpid(tid_children[i], &wstatus, 0);
+
+			if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+				/* No GPU state for this PID — remove from list */
+				pr_info("pid %d has no GPU state, skipping\n", rpi->pid);
+				list_del(&rpi->list);
+				xfree(rpi);
+				restore_pid_count--;
+			} else {
+				rpi->restore_tid = atoi(buf);
+				pr_info("pid %d restore_tid=%d\n", rpi->pid, rpi->restore_tid);
+			}
+			i++;
+		}
+
+		xfree(tid_children);
+		xfree(tid_pipes);
+	}
+
+	if (restore_pid_count == 0) {
+		pr_info("no GPU processes found\n");
+		goto cleanup;
+	}
+
+	pr_info("parallel restore: %d GPU processes after TID resolution\n", restore_pid_count);
+
+	/* Phase 1: Resume all restore threads */
+	list_for_each_entry(rpi, &restore_pids, list) {
+		pr_info("resuming restore thread %d for pid %d\n", rpi->restore_tid, rpi->pid);
+		if (resume_restore_thread(rpi->restore_tid, &rpi->save_sigset)) {
+			pr_err("Failed to resume restore thread for pid %d\n", rpi->pid);
+			ret = -1;
+			goto cleanup;
+		}
+	}
+
+	/* Phase 2: Fork all cuda-checkpoint --action restore in parallel */
+	{
+		int *children = xmalloc(restore_pid_count * sizeof(int));
+		if (!children) { ret = -1; goto cleanup; }
+
+		i = 0;
+		list_for_each_entry(rpi, &restore_pids, list) {
+			char pid_buf[16];
+			snprintf(pid_buf, sizeof(pid_buf), "%d", rpi->pid);
+			const char *args[] = { CUDA_CHECKPOINT, "--action", ACTION_RESTORE,
+					       "--pid", pid_buf, NULL };
+			pr_info("launching parallel restore for pid %d\n", rpi->pid);
+			children[i] = launch_cuda_checkpoint_async(args);
+			if (children[i] == -1) {
+				pr_err("Failed to fork restore for pid %d\n", rpi->pid);
+				ret = -1;
+			}
+			i++;
+		}
+
+		/* Wait for all restore children */
+		for (i = 0; i < restore_pid_count; i++) {
+			if (children[i] == -1)
+				continue;
+			int wstatus;
+			if (waitpid(children[i], &wstatus, 0) == -1) {
+				pr_perror("waitpid failed for restore child %d", children[i]);
+				ret = -1;
+			} else if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+				pr_err("cuda-checkpoint restore failed for child %d (status %d)\n",
+				       children[i], wstatus);
+				ret = -1;
+			}
+		}
+
+		if (ret) {
+			xfree(children);
+			goto cleanup;
+		}
+
+		/* Phase 3: Fork all cuda-checkpoint --action unlock in parallel */
+		i = 0;
+		list_for_each_entry(rpi, &restore_pids, list) {
+			char pid_buf[16];
+			snprintf(pid_buf, sizeof(pid_buf), "%d", rpi->pid);
+			const char *args[] = { CUDA_CHECKPOINT, "--action", ACTION_UNLOCK,
+					       "--pid", pid_buf, NULL };
+			pr_info("launching parallel unlock for pid %d\n", rpi->pid);
+			children[i] = launch_cuda_checkpoint_async(args);
+			if (children[i] == -1) {
+				pr_err("Failed to fork unlock for pid %d\n", rpi->pid);
+				ret = -1;
+			}
+			i++;
+		}
+
+		/* Wait for all unlock children */
+		for (i = 0; i < restore_pid_count; i++) {
+			if (children[i] == -1)
+				continue;
+			int wstatus;
+			if (waitpid(children[i], &wstatus, 0) == -1) {
+				pr_perror("waitpid failed for unlock child %d", children[i]);
+				ret = -1;
+			} else if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+				pr_err("cuda-checkpoint unlock failed for child %d (status %d)\n",
+				       children[i], wstatus);
+				ret = -1;
+			}
+		}
+
+		xfree(children);
+	}
+
+cleanup:
+	/* Phase 4: Interrupt all restore threads */
+	list_for_each_entry(rpi, &restore_pids, list) {
+		pr_info("interrupting restore thread %d for pid %d\n", rpi->restore_tid, rpi->pid);
+		if (interrupt_restore_thread(rpi->restore_tid, &rpi->save_sigset)) {
+			pr_err("Failed to interrupt restore thread for pid %d\n", rpi->pid);
+			ret = -1;
+		}
+	}
+
+	/* Free the list */
+	{
+		struct restore_pid_info *n;
+		list_for_each_entry_safe(rpi, n, &restore_pids, list) {
+			list_del(&rpi->list);
+			xfree(rpi);
+		}
+	}
+	restore_pid_count = 0;
+
+	return ret;
+}
+CR_PLUGIN_REGISTER_HOOK(CR_PLUGIN_HOOK__RESUME_DEVICES_LATE_FLUSH, cuda_plugin_resume_devices_late_flush)
 
 /**
  * Check if a CUDA device is available on the system
