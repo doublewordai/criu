@@ -1568,7 +1568,7 @@ static int fd_poll(int inotify_fd)
 /*
  * Call preadv() but limit size of the read. Zero `max_to_read` skips the limit.
  */
-static ssize_t preadv_limited(int fd, struct iovec *iovs, int nr, off_t offs, size_t max_to_read)
+static __maybe_unused ssize_t preadv_limited(int fd, struct iovec *iovs, int nr, off_t offs, size_t max_to_read)
 {
 	size_t saved_last_iov_len = 0;
 	ssize_t ret;
@@ -1886,53 +1886,44 @@ __visible long __export_restore_task(struct task_restore_args *args)
 	}
 
 	/*
-	 * Now read the contents (if any)
+	 * Now map the page contents (if any).
+	 *
+	 * Instead of reading page data from the image file into anonymous
+	 * VMAs (which triggers 1.5M page faults for a 6 GiB checkpoint),
+	 * we mmap the pages file directly at the target addresses with
+	 * MAP_PRIVATE | MAP_FIXED.  This makes the kernel point the page
+	 * table entries at the existing page cache pages — zero copy, zero
+	 * page allocation.  Writes trigger copy-on-write (same as anonymous).
+	 *
+	 * Pages that are never written after restore (dead checkpoint weight)
+	 * stay as file-backed page cache references with zero allocation cost.
 	 */
-
 	rio = args->vma_ios;
 	for (i = 0; i < args->vma_ios_n; i++) {
 		struct iovec *iovs = rio->iovs;
-		int nr = rio->nr_iovs;
-		ssize_t r;
+		int j;
+		loff_t off = rio->off;
 
-		while (nr) {
-			pr_debug("Preadv %lx:%d... (%d iovs)\n", (unsigned long)iovs->iov_base, (int)iovs->iov_len, nr);
-			/*
-			 * If we're requested to punch holes in the file after reading we do
-			 * it to save memory. Limit the reads then to an arbitrary block size.
-			 */
-			r = preadv_limited(args->vma_ios_fd, iovs, nr, rio->off,
-					   args->auto_dedup ? AUTO_DEDUP_OVERHEAD_BYTES : 0);
-			if (r < 0) {
-				pr_err("Can't read pages data (%d)\n", (int)r);
+		for (j = 0; j < rio->nr_iovs; j++) {
+			unsigned long addr = (unsigned long)iovs[j].iov_base;
+			unsigned long len = iovs[j].iov_len;
+			unsigned long mapped;
+
+			pr_debug("mmap_file %lx:%ld from offset %ld\n",
+				 addr, len, (long)off);
+
+			mapped = sys_mmap((void *)addr, len,
+					  PROT_READ | PROT_WRITE,
+					  MAP_PRIVATE | MAP_FIXED,
+					  args->vma_ios_fd, off);
+
+			if (IS_ERR((void *)mapped)) {
+				pr_err("Zero-copy mmap failed at %lx len %ld off %ld: %ld\n",
+				       addr, len, (long)off, mapped);
 				goto core_restore_end;
 			}
 
-			pr_debug("`- returned %ld\n", (long)r);
-			/* If the file is open for writing, then it means we should punch holes
-			 * in it. */
-			if (r > 0 && args->auto_dedup) {
-				int fr = sys_fallocate(args->vma_ios_fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
-						       rio->off, r);
-				if (fr < 0) {
-					pr_debug("Failed to punch holes with fallocate: %d\n", fr);
-				}
-			}
-			rio->off += r;
-			/* Advance the iovecs */
-			do {
-				if (iovs->iov_len <= r) {
-					pr_debug("   `- skip pagemap\n");
-					r -= iovs->iov_len;
-					iovs++;
-					nr--;
-					continue;
-				}
-
-				iovs->iov_base += r;
-				iovs->iov_len -= r;
-				break;
-			} while (nr > 0);
+			off += len;
 		}
 
 		rio = ((void *)rio) + RIO_SIZE(rio->nr_iovs);
