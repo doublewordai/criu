@@ -46,6 +46,14 @@ typedef enum {
 bool plugin_disabled = false;
 bool plugin_added_to_inventory = false;
 
+#define MAX_EXT_FILES 64
+static struct {
+	int id;
+	int major;
+	int minor;
+} ext_file_map[MAX_EXT_FILES];
+static int ext_file_count = 0;
+
 struct pid_info {
 	int pid;
 	char checkpointed;
@@ -1038,6 +1046,12 @@ int cuda_plugin_dump_ext_file(int fd, int id)
 
 	if (major(st.st_rdev) == NVIDIA_MAJOR ||
 	    major(st.st_rdev) == NVIDIA_UVM_MAJOR) {
+		if (ext_file_count < MAX_EXT_FILES) {
+			ext_file_map[ext_file_count].id = id;
+			ext_file_map[ext_file_count].major = major(st.st_rdev);
+			ext_file_map[ext_file_count].minor = minor(st.st_rdev);
+			ext_file_count++;
+		}
 		pr_info("cuda_plugin: claiming nvidia ext file fd %d (dev %d:%d) id %#x\n",
 			fd, major(st.st_rdev), minor(st.st_rdev), id);
 		return 0;
@@ -1046,5 +1060,33 @@ int cuda_plugin_dump_ext_file(int fd, int id)
 	return -ENOTSUP;
 }
 CR_PLUGIN_REGISTER_HOOK(CR_PLUGIN_HOOK__DUMP_EXT_FILE, cuda_plugin_dump_ext_file)
+
+/*
+ * On restore, we don't know which ext-file IDs are ours (the dump-side map
+ * isn't persisted). Open /dev/nvidiactl for every ext-file restore request;
+ * the kernel will hand back a valid FD. If another plugin claims the ID
+ * first (returning a non-negative FD), CRIU won't call us.
+ *
+ * This works because nvidiactl is the control device — opening it is
+ * idempotent and doesn't create GPU-specific state. The actual CUDA
+ * context is restored separately by cuda-checkpoint --action restore.
+ */
+int cuda_plugin_restore_ext_file(int id)
+{
+	int fd;
+
+	if (plugin_disabled)
+		return -ENOTSUP;
+
+	fd = open("/dev/nvidiactl", O_RDWR);
+	if (fd < 0) {
+		pr_perror("cuda_plugin: failed to open /dev/nvidiactl for ext file id %#x", id);
+		return -ENOTSUP;
+	}
+
+	pr_info("cuda_plugin: restored ext file id %#x -> /dev/nvidiactl (fd %d)\n", id, fd);
+	return fd;
+}
+CR_PLUGIN_REGISTER_HOOK(CR_PLUGIN_HOOK__RESTORE_EXT_FILE, cuda_plugin_restore_ext_file)
 
 CR_PLUGIN_REGISTER("cuda_plugin", cuda_plugin_init, cuda_plugin_fini)
