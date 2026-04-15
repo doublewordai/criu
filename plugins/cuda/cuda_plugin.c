@@ -1017,4 +1017,34 @@ void cuda_plugin_fini(int stage, int ret)
 	if (stage == CR_PLUGIN_STAGE__DUMP)
 		dealloc_pid_buffer(&cuda_pids);
 }
+/*
+ * Claim NVIDIA control and UVM device FDs so CRIU saves them as ext-files
+ * rather than failing with "Can't dump file of that type".  The actual
+ * device state is handled by cuda-checkpoint via PAUSE/CHECKPOINT/RESUME
+ * hooks; we just need to stop the FD dump from rejecting these chr devs.
+ */
+#define NVIDIA_MAJOR 195
+#define NVIDIA_UVM_MAJOR 510
+
+int cuda_plugin_dump_ext_file(int fd, int id)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) == -1)
+		return -ENOTSUP;
+
+	if (!S_ISCHR(st.st_mode))
+		return -ENOTSUP;
+
+	if (major(st.st_rdev) == NVIDIA_MAJOR ||
+	    major(st.st_rdev) == NVIDIA_UVM_MAJOR) {
+		pr_info("cuda_plugin: claiming nvidia ext file fd %d (dev %d:%d) id %#x\n",
+			fd, major(st.st_rdev), minor(st.st_rdev), id);
+		return 0;
+	}
+
+	return -ENOTSUP;
+}
+CR_PLUGIN_REGISTER_HOOK(CR_PLUGIN_HOOK__DUMP_EXT_FILE, cuda_plugin_dump_ext_file)
+
 CR_PLUGIN_REGISTER("cuda_plugin", cuda_plugin_init, cuda_plugin_fini)
